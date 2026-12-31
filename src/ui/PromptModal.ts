@@ -17,7 +17,9 @@ export class PromptModal extends Modal {
     app: App,
     private title: string,
     private fields: PromptField[],
-    private onSubmit: (values: Record<string, string>) => void
+    private onSubmit: (values: Record<string, string>) => void,
+    /** Shown above the fields: what the action will and will not do. */
+    private note?: string
   ) {
     super(app);
   }
@@ -25,6 +27,7 @@ export class PromptModal extends Modal {
   onOpen(): void {
     const { contentEl } = this;
     this.titleEl.setText(this.title);
+    if (this.note) contentEl.createEl("p", { text: this.note, cls: "setting-item-description" });
 
     const submit = (): void => {
       this.close();

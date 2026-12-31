@@ -66,7 +66,9 @@ export function selectDuplicateCopiesToTrash(
     let trashList = eligible;
     // Never remove the last surviving copy of the content.
     if (survivors === 0 && trashList.length > 0) trashList = trashList.slice(1);
-    toTrash.push(...trashList);
+    // One at a time, not `push(...trashList)`: spreading a cluster puts every
+    // path on the argument stack, which throws RangeError past ~65k.
+    for (const p of trashList) toTrash.push(p);
   }
   return toTrash;
 }

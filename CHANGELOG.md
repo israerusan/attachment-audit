@@ -2,6 +2,61 @@
 
 All notable changes to Attachment Audit are documented here. This project adheres to [Keep a Changelog](https://keepachangelog.com/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] - 2026-12-31
+
+A hardening release from an outside-model review (Codex, Copilot) plus an
+independent code review, in two rounds.
+
+### Fixed — data loss
+
+- **A cleanup whose history cannot be saved now really does not run.** 1.3.3
+  added that guard, but it listened for an error Obsidian never reports: the
+  plugin API's settings save swallows write failures. On a full disk, a
+  read-only vault or a `data.json` held by a sync client, a bulk trash ran,
+  looked restorable, and lost its undo record at the next restart. Settings and
+  history are now written so that a failure is seen, and the cleanup refuses or
+  stops. Verified in Obsidian 1.15.1 with a read-only `data.json`.
+- **A data.json that cannot be read is no longer overwritten with defaults.** If
+  the settings file was truncated or held by a sync client at startup, the
+  plugin loaded defaults and then saved them straight away, replacing your
+  cleanup history and license key. The unreadable file is now kept as
+  `data.unreadable-<time>.json` first. If it cannot even be copied, nothing is
+  saved and no cleanup runs until you reload Obsidian.
+- **Cleanups, restores and scans no longer run on top of each other.** Starting a
+  scan during a long trash, or a second cleanup during the first, could let the
+  running cleanup re-check its safety verdict against too few notes, and two
+  cleanups could knock each other's records out of the history. One action now
+  runs at a time; a scan you ask for meanwhile starts when it finishes.
+- **No file is changed without an undo record.** A move of more than 5,000 files
+  carried on silently past what the history can hold for one action, so the rest
+  could not be undone. Trash and move now stop at that limit and tell you to run
+  them again. Changing the history setting while a cleanup or rename runs no
+  longer stops the rest of it being recorded.
+- **A settings save can no longer overwrite a cleanup's history.** Saves now run
+  one at a time, each writing the latest state, so a slow background save
+  finishing last cannot put back an older copy without the record just saved.
+- **An image referenced from CSS with an escaped space is no longer trashed.**
+  `url(assets/my\ image.png)` in a snippet or theme was not seen as a reference.
+
+### Fixed
+
+- Undoing a move or rename works again after you switch cleanup history off; it
+  was refused as "not the one that was moved" every time.
+- A restore whose history write fails no longer freezes the history window on
+  "Restoring…". It stops, keeps what it restored, and tells you.
+- A scan whose summary could not be saved no longer shows "That scan didn't
+  finish" over its own fresh results.
+- Saving an ignore, a review mark or a setting now tells you when it fails,
+  instead of failing silently.
+- The rename prompt now says which references Obsidian will not update, as the
+  move dialog does.
+- Renaming or deleting a folder no longer forgets that you ignored a broken link
+  inside it.
+- The review queue no longer skips a file, keeps rows for a file you just
+  trashed or moved, or ignores the wrong issue when you move on mid-save.
+- A duplicate group of thousands of identical files no longer slows the scan
+  down quadratically.
+
 ## [1.3.4] - 2026-11-28
 
 Fixes from an outside-model review (Grok, Copilot).

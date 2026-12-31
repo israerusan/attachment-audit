@@ -185,6 +185,9 @@ export class MentionMatcher {
  * - **Parenthesis-encoded.** `encodeURIComponent` leaves `()` literal but URLs
  *   frequently encode them: `photo%20%281%29.png`.
  * - **HTML-entity-encoded `&`.** Pasted web content writes `a&amp;b.png`.
+ * - **CSS-escaped.** An unquoted `url()` must backslash-escape spaces, quotes
+ *   and parentheses, so a snippet's `url(assets/my\ image.png)` shares no
+ *   substring with `my image.png`, and the image it styles read as unused.
  *
  * Cheap in the common case: a pure-ASCII name with no spaces or `&` is identical
  * in all forms and yields exactly one pattern.
@@ -206,6 +209,8 @@ export function fileNameVariants(fileName: string): string[] {
     add(raw);
     // `&` written as an HTML entity in pasted markup.
     if (raw.includes("&")) add(raw.replace(/&/g, "&amp;"));
+    // The CSS escape of the characters an unquoted `url()` cannot carry bare.
+    add(raw.replace(/[\s'"()\\]/g, (c) => `\\${c}`));
 
     let encoded: string;
     try {

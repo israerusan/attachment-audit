@@ -1,13 +1,13 @@
 # Architecture
 
-Three invariants hold this plugin together. Each existed only as a comment in one
+Four invariants hold this plugin together. Each existed only as a comment in one
 file before this document, which is how two of the three had already been broken
 once. If you change anything here, change this file too.
 
 ## 1. `src/core/**` is pure and Node-testable
 
 Nothing under `src/core` imports `obsidian`, with exactly one exception named
-below. That is what lets 38 test files run under plain Node with no Obsidian
+below. That is what lets 41 test files run under plain Node with no Obsidian
 harness, and it is why the detectors, the regex screen, the settings normalizer
 and the restore selector are all testable at all.
 
@@ -64,6 +64,38 @@ Three rules follow, and all three were learned the hard way:
   allowlist makes every format nobody thought of into a file we will delete
   things on behalf of but never read.
 
+## 4. One vault-changing operation at a time, and never during a scan
+
+Trash, duplicate cleanup, move, rename, restore and history changes all run
+through `AttachmentManagerPlugin.exclusive`, which refuses to start one while a
+scan or another one is in flight. A scan asked for while one holds the lock is
+queued, and `exclusive` starts it the moment the lock is released.
+
+Every overlap broke something real. A scan resets the mention basis when it
+starts, so a cleanup that re-established its gate mid-batch read only what
+changed since the scan *started*, not since the scan its verdict came from. Two
+cleanups held two open history batches, and one could trim the other out of
+the journal while it was still recording. Clearing the history detached a
+running batch. And because windows share one plugin instance, two history
+modals could restore the same batch at once.
+
+Two rules ride on this one:
+
+- **No mutation without a record it can be undone from.** `journalWritable`
+  proves the history can be written before an action starts, and both mutation
+  loops ask `batchHasRoom` before every file, stopping at
+  `MAX_JOURNAL_ENTRIES` rather than changing a file they cannot record.
+- **Settings are read and written through the adapter, never `loadData` /
+  `saveData`.** Obsidian's `Vault.readJson` and `writeJson` swallow every error
+  (a corrupt file loads as `undefined`, a failed write resolves), so every
+  history guard built on them was inert until 1.3.5. `readSettingsFile` and
+  `writeSettingsFile` are the boundary; tests stub `writeSettingsFile`, and
+  test the real pair against a fake adapter.
+- **An unreadable `data.json` is never overwritten.** It holds the cleanup
+  history and the license key. `loadSettings` copies it aside before anything
+  saves; if it cannot even be read for the copy, every write is held for the
+  session, which also stops every cleanup, since none can record.
+
 ## Where things live
 
 | Path | Holds |
@@ -72,6 +104,7 @@ Three rules follow, and all three were learned the hard way:
 | `src/core/detectors/` | one pure function per issue type |
 | `src/core/safety/` | the Aho-Corasick mention matcher, canvas path extraction |
 | `src/core/journal/` | the cleanup journal and trashed-file identification |
+| `src/core/paths/` | move/rename target paths, and remapping state on rename/delete |
 | `src/core/rules/` | custom rules, the regex safety screen, severity sorting |
 | `src/core/settings/` | defaults, migrations, normalization of untrusted `data.json` |
 | `src/ui/` | the dashboard, results list, modals — DOM only |
@@ -79,10 +112,12 @@ Three rules follow, and all three were learned the hard way:
 
 `src/main.ts` is the known weak point: it still carries scan orchestration, the
 destructive actions, the restore subsystem, and persisted-state bookkeeping in
-one class. The extractions worth doing, in order of value, are the restore
-subsystem (`recordBatch` through `ensureParentFolder`), the cleanup actions, and
-the path-remapping helpers (`migratePath`, `remapLastResult`, `dropPath`), which
-are pure and currently untested.
+one class. The path-remapping math for rename/delete events now lives, pure and
+tested, in `src/core/paths/pathRemap.ts`. The extractions still worth doing, in
+order of value, are the restore subsystem (`recordBatch` through
+`ensureParentFolder`) and the cleanup actions. Until then,
+`test/destructiveLoops.test.ts` drives them on a fake vault via
+`Object.create(prototype)`.
 
 ## Identity
 

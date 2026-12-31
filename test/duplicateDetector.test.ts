@@ -27,4 +27,22 @@ assert.strictEqual(duplicateDetector(makeStat({ path: "solo.png", hash: "h2" }),
 // Hash present but not in the map -> not a duplicate.
 assert.strictEqual(duplicateDetector(makeStat({ path: "z.png", hash: "nope" }), hashMap), null);
 
+// A pathological cluster (a broken sync leaving thousands of identical files)
+// must cost constant work per member, not a walk of the whole cluster each time.
+{
+  const n = 20000;
+  const paths = Array.from({ length: n }, (_, i) => `sync/copy-${i}.png`);
+  const big = new Map<string, string[]>([["z", paths]]);
+  const started = Date.now();
+  let flagged = 0;
+  for (const p of paths) if (duplicateDetector(makeStat({ path: p, hash: "z" }), big)) flagged++;
+  assert.strictEqual(flagged, n);
+  assert.ok(Date.now() - started < 1000, "20,000 members are classified in well under a second");
+  // The sample never names the file itself, wherever it sits in the cluster.
+  const last = duplicateDetector(makeStat({ path: paths[n - 1], hash: "z" }), big);
+  assert.strictEqual(last?.reason, `Identical to ${n - 1} other files`);
+  const first = duplicateDetector(makeStat({ path: paths[0], hash: "z" }), big);
+  assert.ok(first && !first.details?.includes(`${paths[0]},`) && first.details?.includes(paths[5]));
+}
+
 console.log("duplicateDetector tests passed");

@@ -416,7 +416,10 @@ function renderRow(
                 void plugin.renameAttachment(path, next).then((newPath) => {
                   if (newPath) void plugin.settleCacheThenRescan([newPath]);
                 });
-              }
+              },
+              // The move dialog has always said what Obsidian will not rewrite; a
+              // rename breaks exactly the same references and said nothing.
+              plugin.describeUnrewrittenReferences()
             ).open();
           })
       );

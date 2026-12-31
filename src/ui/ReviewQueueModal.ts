@@ -57,7 +57,7 @@ export class ReviewQueueModal extends Modal {
         void this.plugin.bulkTrashUnused([issue], true).then((changed) => {
           if (changed.length) {
             this.plugin.handleTrashed(changed);
-            this.dropIssue(issue);
+            this.dropPath(issue.attachmentPath);
           }
         }),
       [issue.attachmentPath]
@@ -75,7 +75,7 @@ export class ReviewQueueModal extends Modal {
       () =>
         void this.plugin.bulkMoveToAttachmentFolder([issue]).then((changed) => {
           if (changed.length) {
-            this.dropIssue(issue);
+            this.dropPath(issue.attachmentPath);
             void this.plugin.settleCacheThenRescan(changed);
           }
         }),
@@ -208,31 +208,37 @@ export class ReviewQueueModal extends Modal {
     const issue = this.current();
     if (!issue) return;
     await this.plugin.setIgnored(issue, true);
-    this.dropCurrent();
+    // The issue captured BEFORE the await: the user may have moved on while the
+    // save ran, and dropping "current" then removed the wrong row.
+    this.dropWhere((i) => i !== issue);
   }
 
   private async excludeCurrent(): Promise<void> {
     const issue = this.current();
     if (!issue || issue.exists === false) return;
-    const path = issue.attachmentPath;
-    await this.plugin.excludeAttachment(path);
-    this.queue = this.queue.filter((i) => i.attachmentPath !== path);
-    if (this.index >= this.queue.length) this.index = Math.max(0, this.queue.length - 1);
-    if (this.queue.length === 0) {
-      new Notice(`${PRODUCT_NAME}: review complete.`);
-      this.close();
-      return;
-    }
-    this.renderCurrent();
+    await this.plugin.excludeAttachment(issue.attachmentPath);
+    this.dropPath(issue.attachmentPath);
   }
 
-  private dropCurrent(): void {
-    this.dropIssue(this.current());
+  /**
+   * Drop EVERY queued issue for a file that is gone from where it was. A file
+   * can carry several (unused, large and junk-named at once), and dropping only
+   * the one acted on left the others in the queue pointing at a path that no
+   * longer held anything, whose actions could then only fail.
+   */
+  private dropPath(path: string): void {
+    this.dropWhere((i) => i.attachmentPath !== path);
   }
 
-  private dropIssue(target: AttachmentIssue | null): void {
-    if (!target) return;
-    this.queue = this.queue.filter((i) => i !== target);
+  private dropWhere(keep: (issue: AttachmentIssue) => boolean): void {
+    // The action may have finished after the user moved on, and rows dropped
+    // ABOVE the current one shift it. Stay on the issue being shown, or, when it
+    // was itself dropped, on the one that followed it.
+    const current = this.current();
+    const droppedBefore = this.queue.slice(0, this.index).filter((i) => !keep(i)).length;
+    this.queue = this.queue.filter(keep);
+    this.index =
+      current && keep(current) ? this.queue.indexOf(current) : this.index - droppedBefore;
     if (this.index >= this.queue.length) this.index = Math.max(0, this.queue.length - 1);
     if (this.queue.length === 0) {
       new Notice(`${PRODUCT_NAME}: review complete.`);

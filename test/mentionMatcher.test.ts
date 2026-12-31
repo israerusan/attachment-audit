@@ -1,8 +1,19 @@
 import assert from "node:assert";
 import { MentionMatcher, fileNameVariants } from "../src/core/safety/mentionMatcher";
 
-// Variants cover raw + percent-encoded (spaces, &, parens, non-ascii).
-assert.deepStrictEqual(fileNameVariants("a b.png"), ["a b.png", "a%20b.png"]);
+// Variants cover raw + CSS-escaped + percent-encoded (spaces, &, parens, non-ascii).
+assert.deepStrictEqual(fileNameVariants("a b.png"), ["a b.png", "a\\ b.png", "a%20b.png"]);
+// An unquoted CSS `url()` escapes spaces, quotes and parentheses with a backslash,
+// and a snippet written that way must still protect the image it styles.
+{
+  assert.ok(fileNameVariants("chart (1).png").includes("chart\\ \\(1\\).png"));
+  const mCss = new MentionMatcher();
+  for (const v of fileNameVariants("My Image.png")) mCss.addPattern(v, 0);
+  mCss.build();
+  const hCss = new Set<number>();
+  mCss.scanInto(".banner { background: url(assets/My\\ Image.png); }".toLowerCase(), hCss);
+  assert.ok(hCss.has(0), "a CSS-escaped url() reference is a mention");
+}
 // `&` also gets its HTML-entity form — pasted web markup writes `a&amp;b.png`.
 assert.deepStrictEqual(fileNameVariants("a&b.png"), ["a&b.png", "a&amp;b.png", "a%26b.png"]);
 // A pure-ASCII name with no specials stays a SINGLE pattern (keeps the trie small).

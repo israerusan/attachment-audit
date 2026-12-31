@@ -6,6 +6,9 @@ import type { AttachmentStat, DetectorHit } from "../../types";
  * size-bucketed SHA-256 hashing). A stat with no `hash` was never a size-collision
  * candidate, so it cannot be a duplicate. The reason names how many twins exist;
  * `details` lists a few of them.
+ *
+ * Precondition: `hashToPaths.get(stat.hash)` contains `stat.path` exactly once.
+ * The boundary builds the map from these same stats, so it always does.
  */
 export function duplicateDetector(
   stat: AttachmentStat,
@@ -15,19 +18,16 @@ export function duplicateDetector(
   const paths = hashToPaths.get(stat.hash);
   if (!paths || paths.length < 2) return null;
 
-  // Count and sample in ONE allocation-free pass. This runs once per cluster
-  // member, so the old `paths.filter(...)` allocated a (k-1)-element array per
-  // member — O(k^2) pointers of garbage. A pathological cluster is easy to
-  // produce (thousands of zero-byte files from a broken sync share one hash),
-  // and only the count plus the first 5 names are ever used.
-  let count = 0;
+  // Constant work per member, whatever the cluster size. This runs once for
+  // EVERY member, so walking the whole cluster to count it made one cluster of k
+  // copies cost k^2 steps: 400 million for the 20,000 zero-byte files a broken
+  // sync can leave sharing one hash. By the precondition the count is k - 1, and
+  // five names that are not this file are always within the first six.
+  const count = paths.length - 1;
   const sample: string[] = [];
-  for (let i = 0; i < paths.length; i++) {
-    if (paths[i] === stat.path) continue;
-    count++;
-    if (sample.length < 5) sample.push(paths[i]);
+  for (let i = 0; i < paths.length && sample.length < 5; i++) {
+    if (paths[i] !== stat.path) sample.push(paths[i]);
   }
-  if (count === 0) return null;
 
   const more = count > sample.length ? `, +${count - sample.length} more` : "";
   return {

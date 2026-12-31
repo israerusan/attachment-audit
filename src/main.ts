@@ -38,7 +38,8 @@ import { countByType } from "./core/rules/severity";
 import { computeReclaim } from "./core/reclaim/reclaimableSpace";
 import { selectDuplicateCopiesToTrash } from "./core/dedupe/duplicateTrashSelection";
 import { buildMarkdownReport } from "./core/reports/markdownReport";
-import { issueKey, issueKeyPath, issueKeyType, newId } from "./core/utils/ids";
+import { issueKeyPath, issueKeyType, newId } from "./core/utils/ids";
+import { toHex } from "./core/utils/hex";
 import {
   appendBatch,
   MAX_JOURNAL_ENTRIES,
@@ -60,6 +61,14 @@ import {
 } from "./core/journal/trashCandidates";
 import { formatBytes } from "./core/utils/sizes";
 import { planMove, uniquePath, dirName, splitExtension, joinPath } from "./core/paths/pathRewrite";
+import {
+  dropIssues,
+  dropKeySet,
+  dropPaths,
+  remapIssues,
+  remapKeySet,
+  remapPaths,
+} from "./core/paths/pathRemap";
 import { sanitizeBaseName } from "./core/naming/sanitizeName";
 import { migrateRawSettings, normalizeSettings, SCHEMA_VERSION } from "./core/settings/normalize";
 import { LicenseManager } from "./core/license/LicenseManager";
@@ -96,7 +105,6 @@ const RESTORE_COPY_MAX_BYTES = 64 * 1024 * 1024;
  */
 const MAX_REGATES = 5;
 
-/** Where a restored file actually landed, or why it could not be put back. */
 /**
  * The live two-signal verdict for one destructive action: which paths passed the
  * snapshot gates, and which of those a source file still mentions. Kept as one
@@ -120,12 +128,15 @@ interface OpenBatch {
   batch: JournalBatch;
   /** Whether `batch` has been inserted into `settings.journal` yet. */
   attached: boolean;
+  /**
+   * `journalLimit` when the action STARTED. The history setting stays editable
+   * while a long cleanup runs, and reading it live meant that setting it to 0
+   * mid-way silently stopped recording the rest of an action that had already
+   * proven it could be undone. 0 means this action records nothing.
+   */
+  limit: number;
   /** Entries since the last persist, used to bound how often data.json is written. */
   pending: number;
-  /** Files trashed that could NOT be recorded, so the user can be told. */
-  unrecorded: number;
-  /** Set once the per-batch entry ceiling is hit; no further entries are kept. */
-  full: boolean;
   /**
    * Set when persisting the history FAILED (full disk, read-only vault, a sync
    * client holding data.json). The entries exist only in memory from then on, so
@@ -137,14 +148,7 @@ interface OpenBatch {
   saveRecovered: boolean;
 }
 
-/** Lower-case hex of a digest. */
-function toHex(digest: ArrayBuffer): string {
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
-  return hex;
-}
-
+/** Where a restored file actually landed, or why it could not be put back. */
 interface RestoreOutcome {
   /** The path the file now occupies — NOT necessarily its original one. */
   path: string | null;
@@ -196,6 +200,13 @@ export default class AttachmentManagerPlugin extends Plugin {
   private reviewedSet = new Set<string>();
 
   private saveTimer: number | null = null;
+  /**
+   * Set when data.json could be neither loaded nor copied aside. Every write is
+   * held for the session (see {@link preserveUnreadableSettings}).
+   */
+  private holdWrites = false;
+  /** Tail of the settings-write queue; see {@link writeSettingsFile}. */
+  private writeChain: Promise<void> = Promise.resolve();
   private settleTimer: number | null = null;
   /** Resolver for the in-flight settle wait, so a superseded wait can't hang. */
   private settleResolve: (() => void) | null = null;
@@ -209,11 +220,10 @@ export default class AttachmentManagerPlugin extends Plugin {
   /** Cleared on finishSettle so the settle floor timer can't outlive its wait. */
   private settleFloorTimer: number | null = null;
   /**
-   * Batch ids with a restore in flight. Obsidian shares one plugin instance
-   * across windows, so two history modals can otherwise both start the same
-   * restore and the second would pick a different trash candidate.
+   * The vault-changing operation in flight, named for the user ("a cleanup",
+   * "a restore"), or null. See {@link exclusive}.
    */
-  private restoringBatches = new Set<string>();
+  private busyWith: string | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -312,11 +322,11 @@ export default class AttachmentManagerPlugin extends Plugin {
     // A truncated data.json (crash mid-write, sync conflict) must not stop the
     // plugin from loading — fall back to defaults rather than failing onload.
     let stored: unknown = null;
-    try {
-      stored = await this.loadData();
-    } catch (err) {
-      console.error("Attachment Audit: could not read settings, using defaults", err);
-      new Notice(`${PRODUCT_NAME}: settings could not be read — defaults restored.`);
+    const read = await this.readSettingsFile();
+    if (read.ok) stored = read.value;
+    else {
+      console.error("Attachment Audit: could not read settings, using defaults", read.error);
+      await this.preserveUnreadableSettings(read.text);
     }
     const raw = (typeof stored === "object" && stored !== null ? stored : {}) as Record<
       string,
@@ -339,9 +349,121 @@ export default class AttachmentManagerPlugin extends Plugin {
     );
     this.rebuildKeySets();
     // Persist the upgrade once, so the migration doesn't re-run on every load.
+    // Best-effort: a read-only vault must not stop the plugin from loading, and
+    // the migration simply runs again next time.
     if (fromVersion !== SCHEMA_VERSION && fromVersion <= SCHEMA_VERSION) {
-      await this.saveSettings();
+      try {
+        await this.saveSettings();
+      } catch (err) {
+        console.error("Attachment Audit: could not save upgraded settings", err);
+      }
     }
+  }
+
+  /** Where this plugin's settings live, or null outside a real install. */
+  private settingsPath(): string | null {
+    const dir = this.manifest?.dir;
+    return dir ? normalizePath(`${dir}/data.json`) : null;
+  }
+
+  /**
+   * Read data.json directly, NOT through `Plugin.loadData`.
+   *
+   * `loadData` cannot report a failure. Obsidian's `Vault.readJson` catches
+   * every read AND parse error, logs it, and resolves `undefined`, which is
+   * indistinguishable from a fresh install. A truncated data.json was therefore
+   * loaded as "no settings", and the load-time migration save then wrote
+   * defaults over the cleanup history and the license key.
+   */
+  private async readSettingsFile(): Promise<
+    { ok: true; value: unknown } | { ok: false; error: unknown; text?: string }
+  > {
+    const path = this.settingsPath();
+    const adapter = this.app.vault.adapter;
+    if (!path || !adapter) return { ok: true, value: await this.loadData() };
+    let text: string;
+    try {
+      if (!(await adapter.exists(path))) return { ok: true, value: null };
+      text = await adapter.read(path);
+    } catch (error) {
+      return { ok: false, error };
+    }
+    try {
+      return { ok: true, value: JSON.parse(text) as unknown };
+    } catch (error) {
+      return { ok: false, error, text };
+    }
+  }
+
+  /**
+   * Write data.json directly, NOT through `Plugin.saveData`.
+   *
+   * `saveData` cannot report a failure either: `Vault.writeJson` wraps the
+   * write in an empty `catch {}`. Every "the cleanup history could not be
+   * saved" guard in this plugin (`journalWritable`, the mid-cleanup stop, the
+   * restore's stop) was built on a rejection that Obsidian never delivers, so a
+   * full disk or a sync client holding the file let a bulk trash run, look
+   * restorable, and lose its record at the next restart. `adapter.write`
+   * rejects on failure, and this plugin does not implement
+   * `onExternalSettingsChange`, so the mtime bookkeeping `saveData` does is
+   * not needed.
+   */
+  private writeSettingsFile(): Promise<void> {
+    // One write at a time, in call order, each serializing the settings AT ITS
+    // TURN rather than when it was asked for. A background save racing a
+    // cleanup's history flush can then never land last with an older snapshot
+    // and drop the record the cleanup was told was saved. The desktop adapter
+    // queues writes itself; the mobile one does not.
+    const write = async (): Promise<void> => {
+      const path = this.settingsPath();
+      const adapter = this.app.vault.adapter;
+      if (!path || !adapter) {
+        await this.saveData(this.settings);
+        return;
+      }
+      await adapter.write(path, JSON.stringify(this.settings, null, 2));
+    };
+    const next = (this.writeChain ?? Promise.resolve()).then(write);
+    this.writeChain = next.catch(() => undefined); // a failure is the caller's, not the next write's
+    return next;
+  }
+
+  /**
+   * data.json exists but could not be loaded: a truncated write, a sync
+   * conflict, or a sync client holding the file. The plugin carries on with
+   * defaults, but that file holds the cleanup history and the license key, and
+   * it used to be overwritten with defaults by the very first save, which ran
+   * during load to persist the "migration" from an empty blob.
+   *
+   * So the bytes are copied aside first. When even that fails (the file cannot
+   * be read at all), every write is held for the session: nothing is saved,
+   * and because no cleanup runs without a history it can record, nothing is
+   * cleaned up either. Reloading Obsidian tries again.
+   */
+  private async preserveUnreadableSettings(text: string | undefined): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    const dir = this.manifest?.dir;
+    // `text` is present when the file was read but did not parse; when the read
+    // itself failed there is nothing to copy, and writes are held instead.
+    if (adapter && dir && text !== undefined) {
+      const backup = normalizePath(`${dir}/data.unreadable-${Date.now()}.json`);
+      try {
+        await adapter.write(backup, text);
+        new Notice(
+          `${PRODUCT_NAME}: settings could not be read, so defaults are in use. The unreadable file was kept as ${backup}.`,
+          15000
+        );
+        return;
+      } catch (err) {
+        console.error("Attachment Audit: could not keep a copy of the unreadable settings", err);
+      }
+    }
+    this.holdWrites = true;
+    new Notice(
+      `${PRODUCT_NAME}: settings could not be read. To protect your cleanup history and license key, ` +
+        "nothing will be saved or cleaned up until you reload Obsidian.",
+      15000
+    );
   }
 
   async saveSettings(): Promise<void> {
@@ -349,8 +471,9 @@ export default class AttachmentManagerPlugin extends Plugin {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    if (this.holdWrites) return;
     this.materializeKeys();
-    await this.saveData(this.settings);
+    await this.writeSettingsFile();
   }
 
   private materializeKeys(): void {
@@ -362,8 +485,7 @@ export default class AttachmentManagerPlugin extends Plugin {
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = null;
-      this.materializeKeys();
-      void this.saveData(this.settings);
+      this.saveInBackground();
     }, 400);
   }
 
@@ -371,8 +493,22 @@ export default class AttachmentManagerPlugin extends Plugin {
     if (this.saveTimer === null) return;
     window.clearTimeout(this.saveTimer);
     this.saveTimer = null;
+    this.saveInBackground();
+  }
+
+  /**
+   * A save nothing awaits, so its failure is reported here: no caller can. It
+   * used to be a bare `void saveData(...)`, which could not fail visibly at
+   * all (see {@link writeSettingsFile}), so the user was never told an ignore,
+   * review or settings change was gone.
+   */
+  private saveInBackground(): void {
+    if (this.holdWrites) return;
     this.materializeKeys();
-    void this.saveData(this.settings);
+    this.writeSettingsFile().catch((err: unknown) => {
+      console.error("Attachment Audit: could not save settings", err);
+      new Notice(`${PRODUCT_NAME}: your latest changes could not be saved. See the console for the cause.`);
+    });
   }
 
   onunload(): void {
@@ -464,6 +600,17 @@ export default class AttachmentManagerPlugin extends Plugin {
       this.queuedProfileId = profileId;
       return;
     }
+    // A scan resets the mention basis a running cleanup re-checks against, and
+    // its results would describe files the cleanup is still changing. Queued
+    // instead, and started by `exclusive` the moment the lock is released.
+    if (this.busyWith) {
+      if (!this.rescanQueued) {
+        new Notice(`${PRODUCT_NAME}: ${this.busyWith} is running — the scan will start when it finishes.`);
+      }
+      this.rescanQueued = true;
+      this.queuedProfileId = profileId;
+      return;
+    }
     const profile = profileId
       ? this.settings.savedProfiles.find((p) => p.id === profileId)
       : undefined;
@@ -530,7 +677,16 @@ export default class AttachmentManagerPlugin extends Plugin {
       };
       this.settings.onboardingDismissed = true;
       if (!profileId) this.pruneKeys();
-      await this.saveSettings();
+      // Caught HERE, not by the scan's catch below. The scan succeeded and its
+      // results are already on screen; reporting a failed write as "that scan
+      // didn't finish" put a stale-results warning over fresh results, and threw
+      // away a mention basis that was valid for them.
+      try {
+        await this.saveSettings();
+      } catch (err) {
+        console.error("Attachment Audit: could not save the scan summary", err);
+        new Notice(`${PRODUCT_NAME}: the scan finished, but its summary could not be saved. See the console.`);
+      }
 
       {
         const affected = new Set(outstanding.map((i) => i.attachmentPath)).size;
@@ -633,74 +789,58 @@ export default class AttachmentManagerPlugin extends Plugin {
     await this.runScan(this.lastResult?.profileId);
   }
 
-  private migratePath(oldPath: string, newPath: string): boolean {
-    const remap = (p: string): string =>
-      p === oldPath ? newPath : p.startsWith(oldPath + "/") ? newPath + p.slice(oldPath.length) : p;
-    const remapKey = (key: string): string => {
-      const p = issueKeyPath(key);
-      return remap(p) + key.slice(p.length);
-    };
-    const remapSet = (set: Set<string>): boolean => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const k of set) {
-        const nk = remapKey(k);
-        if (nk !== k) changed = true;
-        next.add(nk);
-      }
-      if (changed) {
-        set.clear();
-        for (const k of next) set.add(k);
-      }
-      return changed;
-    };
+  // Rename/delete bookkeeping. The path math is pure and tested in
+  // `core/paths/pathRemap.ts`; these only apply its results.
 
-    let changed = remapSet(this.ignoredSet);
-    changed = remapSet(this.reviewedSet) || changed;
-    const nextEx = this.settings.excludedPaths.map(remap);
-    if (nextEx.some((p, i) => p !== this.settings.excludedPaths[i])) {
-      this.settings.excludedPaths = nextEx;
+  private migratePath(oldPath: string, newPath: string): boolean {
+    let changed = false;
+    const ignored = remapKeySet(this.ignoredSet, oldPath, newPath);
+    if (ignored) {
+      this.ignoredSet = ignored;
+      changed = true;
+    }
+    const reviewed = remapKeySet(this.reviewedSet, oldPath, newPath);
+    if (reviewed) {
+      this.reviewedSet = reviewed;
+      changed = true;
+    }
+    const excluded = remapPaths(this.settings.excludedPaths, oldPath, newPath);
+    if (excluded) {
+      this.settings.excludedPaths = excluded;
       changed = true;
     }
     return changed;
   }
 
   private remapLastResult(oldPath: string, newPath: string): boolean {
-    if (!this.lastResult) return false;
-    let changed = false;
-    this.lastResult.issues = this.lastResult.issues.map((issue) => {
-      const p = issue.attachmentPath;
-      const np =
-        p === oldPath ? newPath : p.startsWith(oldPath + "/") ? newPath + p.slice(oldPath.length) : p;
-      if (np === p) return issue;
-      changed = true;
-      return {
-        ...issue,
-        attachmentPath: np,
-        attachmentName: attachmentBaseName(np),
-        id: issueKey(np, issue.issueType, issue.sourceRuleId),
-      };
-    });
-    return changed;
+    const next = this.lastResult && remapIssues(this.lastResult.issues, oldPath, newPath);
+    if (!this.lastResult || !next) return false;
+    this.lastResult.issues = next;
+    return true;
   }
 
   private dropLastResult(path: string): boolean {
-    if (!this.lastResult) return false;
-    const before = this.lastResult.issues.length;
-    this.lastResult.issues = this.lastResult.issues.filter(
-      (i) => i.attachmentPath !== path && !i.attachmentPath.startsWith(path + "/")
-    );
-    return this.lastResult.issues.length !== before;
+    const next = this.lastResult && dropIssues(this.lastResult.issues, path);
+    if (!this.lastResult || !next) return false;
+    this.lastResult.issues = next;
+    return true;
   }
 
   private dropPath(path: string): boolean {
-    const affected = (p: string): boolean => p === path || p.startsWith(path + "/");
     let changed = false;
-    for (const k of [...this.ignoredSet]) if (affected(issueKeyPath(k))) { this.ignoredSet.delete(k); changed = true; }
-    for (const k of [...this.reviewedSet]) if (affected(issueKeyPath(k))) { this.reviewedSet.delete(k); changed = true; }
-    const nextEx = this.settings.excludedPaths.filter((p) => !affected(p));
-    if (nextEx.length !== this.settings.excludedPaths.length) {
-      this.settings.excludedPaths = nextEx;
+    const ignored = dropKeySet(this.ignoredSet, path);
+    if (ignored) {
+      this.ignoredSet = ignored;
+      changed = true;
+    }
+    const reviewed = dropKeySet(this.reviewedSet, path);
+    if (reviewed) {
+      this.reviewedSet = reviewed;
+      changed = true;
+    }
+    const excluded = dropPaths(this.settings.excludedPaths, path);
+    if (excluded) {
+      this.settings.excludedPaths = excluded;
       changed = true;
     }
     return changed;
@@ -827,6 +967,48 @@ export default class AttachmentManagerPlugin extends Plugin {
   }
 
   // --- Safe destructive actions (single-file is free; bulk is UI-gated to Pro) --
+
+  /**
+   * Run `action` as the ONLY vault-changing operation in flight, or refuse and
+   * return `idle`. Trash, duplicate cleanup, move, rename, restore and history
+   * changes all go through here, and a scan does not start while one runs.
+   *
+   * Each of them already refused to start during a scan, but nothing stopped
+   * them overlapping each other or a scan starting mid-way, and every one of
+   * those overlaps broke something:
+   *  - A scan resets the mention basis when it starts. A trash loop that then
+   *    re-established its safety gate read only what changed since THAT reset,
+   *    not since the scan its verdict came from.
+   *  - Two cleanups each held their own gate and their own open history batch;
+   *    with a small history limit, one batch could trim the other out of the
+   *    journal while it was still recording.
+   *  - Clearing the history mid-cleanup detached the running batch, so the rest
+   *    of that cleanup went unrecorded.
+   *  - Two windows share one plugin instance, so two history modals could start
+   *    the same restore and hand two entries the same trashed file.
+   */
+  private async exclusive<T>(what: string, idle: T, action: () => Promise<T>): Promise<T> {
+    if (this.scanning) {
+      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
+      return idle;
+    }
+    if (this.busyWith) {
+      new Notice(`${PRODUCT_NAME}: ${this.busyWith} is still running — try again when it finishes.`);
+      return idle;
+    }
+    this.busyWith = what;
+    try {
+      return await action();
+    } finally {
+      this.busyWith = null;
+      if (this.rescanQueued && !this.unloaded) {
+        this.rescanQueued = false;
+        const id = this.queuedProfileId;
+        this.queuedProfileId = undefined;
+        void this.runScan(id);
+      }
+    }
+  }
 
   /** Inbound reference count per path, built ONCE from resolvedLinks per action. */
   private inboundMap(): Map<string, number> {
@@ -972,13 +1154,11 @@ export default class AttachmentManagerPlugin extends Plugin {
    * files" setting.
    */
   async bulkTrashUnused(issues: AttachmentIssue[], single = false): Promise<string[]> {
-    if (this.scanning) {
-      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
-      return [];
-    }
-    const paths = unique(issues.map((i) => i.attachmentPath));
-    const gate = await this.openTrashGate(paths, issues);
-    return await this.trashGatedPaths(paths, gate, issues, single);
+    return this.exclusive("a cleanup", [], async () => {
+      const paths = unique(issues.map((i) => i.attachmentPath));
+      const gate = await this.openTrashGate(paths, issues);
+      return await this.trashGatedPaths(paths, gate, issues, single);
+    });
   }
 
   /**
@@ -989,10 +1169,11 @@ export default class AttachmentManagerPlugin extends Plugin {
    * At least one copy of every cluster is always kept.
    */
   async bulkTrashDuplicateCopies(selected: AttachmentIssue[]): Promise<string[]> {
-    if (this.scanning) {
-      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
-      return [];
-    }
+    return this.exclusive("a cleanup", [], () => this.trashDuplicateCopiesExclusive(selected));
+  }
+
+  /** The body of {@link bulkTrashDuplicateCopies}. */
+  private async trashDuplicateCopiesExclusive(selected: AttachmentIssue[]): Promise<string[]> {
     const inbound = this.inboundMap();
     const unused = this.unusedPathSet();
     const allIssues = this.lastResult?.issues ?? [];
@@ -1049,7 +1230,10 @@ export default class AttachmentManagerPlugin extends Plugin {
     // nothing awaited between it and the trash. Scoped to the file's own
     // cluster, so a large batch does not pay for every other cluster each time.
     const clusterOf = new Map<string, string>();
-    const membersOf = new Map<string, string[]>();
+    // A Set per cluster, not an array probed with `includes`: building it that way
+    // was quadratic in the cluster size, and a broken sync can leave thousands of
+    // identical files in one cluster.
+    const membersOf = new Map<string, Set<string>>();
     const allByCluster = new Map<string, AttachmentIssue[]>();
     for (const i of allIssues) {
       if (i.issueType !== "duplicate" || !i.clusterId) continue;
@@ -1057,8 +1241,8 @@ export default class AttachmentManagerPlugin extends Plugin {
       const b = allByCluster.get(i.clusterId) ?? [];
       b.push(i);
       allByCluster.set(i.clusterId, b);
-      const m = membersOf.get(i.clusterId) ?? [];
-      if (!m.includes(i.attachmentPath)) m.push(i.attachmentPath);
+      const m = membersOf.get(i.clusterId) ?? new Set<string>();
+      m.add(i.attachmentPath);
       membersOf.set(i.clusterId, m);
     }
     const selectedByCluster = new Map<string, AttachmentIssue[]>();
@@ -1178,11 +1362,12 @@ export default class AttachmentManagerPlugin extends Plugin {
     // mid-batch must not leave earlier files recorded with the wrong destination.
     const destination = this.trashDestination();
     const batch = this.openJournalBatch("trash", destination);
-    if (!(await this.journalWritable())) return [];
+    if (!(await this.journalWritable(batch.limit))) return [];
     const trashed: string[] = [];
     let skipped = 0;
     let failed = 0;
     let interrupted = false;
+    let capped = false;
 
     for (const path of paths) {
       // Every iteration mutates the vault, so every iteration is also an abort
@@ -1190,6 +1375,10 @@ export default class AttachmentManagerPlugin extends Plugin {
       // kept deleting files on behalf of a plugin the user had just disabled.
       if (this.unloaded) {
         interrupted = true;
+        break;
+      }
+      if (!this.batchHasRoom(batch)) {
+        capped = true;
         break;
       }
       if (!this.app.vault.getFileByPath(path)) {
@@ -1223,7 +1412,7 @@ export default class AttachmentManagerPlugin extends Plugin {
         // reject the genuine trashed file.
         const sizeBytes = preHashFile.stat.size;
         const mtime = preHashFile.stat.mtime;
-        const hashes = await this.maybeHashFile(preHashFile);
+        const hashes = await this.maybeHashFile(preHashFile, batch);
         // The action's own proof (duplicate cleanup re-hashes the file and a
         // survivor). Awaited HERE, before the gate is re-established, so every
         // await is behind us when the final checks run; it returns the
@@ -1303,12 +1492,7 @@ export default class AttachmentManagerPlugin extends Plugin {
     await this.closeJournalBatch(batch);
     this.reportBulk("Trashed", trashed.length, skipped, failed, reclaimed);
     this.reportJournalSaveFailure(batch, "the files just trashed");
-    if (batch.unrecorded > 0) {
-      new Notice(
-        `${PRODUCT_NAME}: ${plural(batch.unrecorded, "file")} could not be added to the cleanup history and ${batch.unrecorded === 1 ? "is" : "are"} not restorable from here — look in the trash.`,
-        10000
-      );
-    }
+    if (capped) this.reportCapped(trashed.length, "trashed");
     if (interrupted) {
       new Notice(`${PRODUCT_NAME}: cleanup stopped early because the plugin was unloaded.`);
     }
@@ -1324,10 +1508,11 @@ export default class AttachmentManagerPlugin extends Plugin {
    * suffix; a file already in place is skipped.
    */
   async bulkMoveToAttachmentFolder(issues: AttachmentIssue[]): Promise<string[]> {
-    if (this.scanning) {
-      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
-      return [];
-    }
+    return this.exclusive("a move", [], () => this.moveToAttachmentFolderExclusive(issues));
+  }
+
+  /** The body of {@link bulkMoveToAttachmentFolder}. */
+  private async moveToAttachmentFolderExclusive(issues: AttachmentIssue[]): Promise<string[]> {
     const folder = this.settings.attachmentFolder.trim();
     if (!folder) {
       new Notice(`${PRODUCT_NAME}: set an attachment folder in settings first.`);
@@ -1361,13 +1546,15 @@ export default class AttachmentManagerPlugin extends Plugin {
     // Both endpoints, so the move can be reversed. `moved` alone only carries the
     // destination, which is not enough to put anything back.
     const batch = this.openJournalBatch("move");
-    if (!(await this.journalWritable())) return [];
+    if (!(await this.journalWritable(batch.limit))) return [];
     const inSubfolder: string[] = [];
     let interrupted = false;
+    let capped = false;
     let skipped = 0;
     let failed = 0;
     for (const path of unique(issues.map((i) => i.attachmentPath))) {
       if (this.unloaded) { interrupted = true; break; }
+      if (!this.batchHasRoom(batch)) { capped = true; break; }
       const file = this.app.vault.getFileByPath(path);
       if (!file) { skipped++; continue; }
       // A file already SOMEWHERE under the attachment folder is left alone.
@@ -1394,7 +1581,7 @@ export default class AttachmentManagerPlugin extends Plugin {
         // path, the undo relocated a stranger — and rewrote every link in the
         // vault to point at it. The machinery to prevent that already existed and
         // was simply not wired here.
-        const hashes = await this.maybeHashFile(file);
+        const hashes = await this.maybeHashFile(file, batch);
         // Changed while it was read: the hash would not describe what is moved,
         // and undo could never identify it again.
         const after = this.app.vault.getFileByPath(path);
@@ -1422,6 +1609,7 @@ export default class AttachmentManagerPlugin extends Plugin {
     await this.closeJournalBatch(batch);
     this.reportBulk("Moved", moved.length, skipped, failed);
     this.reportJournalSaveFailure(batch, "the files just moved");
+    if (capped) this.reportCapped(moved.length, "moved");
     if (interrupted) {
       new Notice(`${PRODUCT_NAME}: move stopped early because the plugin was unloaded.`);
     }
@@ -1442,10 +1630,11 @@ export default class AttachmentManagerPlugin extends Plugin {
    * Returns the new path, or null if it couldn't rename.
    */
   async renameAttachment(path: string, newBasename: string): Promise<string | null> {
-    if (this.scanning) {
-      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
-      return null;
-    }
+    return this.exclusive("a rename", null, () => this.renameAttachmentExclusive(path, newBasename));
+  }
+
+  /** The body of {@link renameAttachment}. */
+  private async renameAttachmentExclusive(path: string, newBasename: string): Promise<string | null> {
     const { name: clean, reason } = sanitizeBaseName(newBasename);
     if (!clean) {
       new Notice(`${PRODUCT_NAME}: ${reason ?? "enter a valid name."}`);
@@ -1468,9 +1657,13 @@ export default class AttachmentManagerPlugin extends Plugin {
     }
     const sizeBytes = file.stat.size;
     const mtime = file.stat.mtime;
+    // The history policy, read ONCE, as the bulk actions do through OpenBatch.
+    // Read live at each step, switching history off during the hash or the
+    // rename skipped the record of a rename that had already happened.
+    const limit = this.settings.journalLimit;
     // Taken BEFORE the rename, so `reverseMove` can verify identity by content
     // rather than by size alone.
-    const hashes = await this.maybeHashFile(file);
+    const hashes = limit > 0 ? await this.contentHash(file) : undefined;
     // Same two guards as bulk move. Changed while it was read: the recorded hash
     // would not describe what is renamed, so undo could never identify it.
     if (
@@ -1482,7 +1675,7 @@ export default class AttachmentManagerPlugin extends Plugin {
       return null;
     }
     // And no rename without a history record it can be undone from.
-    if (!(await this.journalWritable())) return null;
+    if (!(await this.journalWritable(limit))) return null;
     try {
       await this.app.fileManager.renameFile(file, target);
     } catch (err) {
@@ -1495,9 +1688,11 @@ export default class AttachmentManagerPlugin extends Plugin {
     // so the user was told "rename failed" about a file that HAD been renamed and
     // the caller skipped its refresh, leaving the dashboard pointing at a path
     // that no longer existed. `recordBatch` now swallows its own write errors.
-    const recorded = await this.recordBatch("rename", [
-      { from: path, to: target, sizeBytes, mtime, headHash: hashes?.head, fullHash: hashes?.full },
-    ]);
+    const recorded = await this.recordBatch(
+      "rename",
+      [{ from: path, to: target, sizeBytes, mtime, headHash: hashes?.head, fullHash: hashes?.full }],
+      limit
+    );
     new Notice(
       recorded
         ? `${PRODUCT_NAME}: renamed to ${attachmentBaseName(target)}.`
@@ -1511,14 +1706,16 @@ export default class AttachmentManagerPlugin extends Plugin {
   /**
    * Record one completed action. Called AFTER the mutation, with only the files
    * that actually changed, so the history can never claim something that didn't
-   * happen. A `journalLimit` of 0 turns recording off entirely.
+   * happen. `limit` is the history setting as it was when the action started;
+   * 0 turns recording off entirely.
    */
   private async recordBatch(
     op: CleanupOp,
     entries: JournalEntry[],
+    limit: number,
     trashDestination?: TrashDestination
   ): Promise<boolean> {
-    if (entries.length === 0 || this.settings.journalLimit <= 0) return true;
+    if (entries.length === 0 || limit <= 0) return true;
     const batch: JournalBatch = {
       id: newId("batch"),
       at: new Date().toISOString(),
@@ -1526,7 +1723,7 @@ export default class AttachmentManagerPlugin extends Plugin {
       trashDestination,
       entries,
     };
-    this.settings.journal = appendBatch(this.settings.journal, batch, this.settings.journalLimit);
+    this.settings.journal = appendBatch(this.settings.journal, batch, limit);
     return await this.saveJournal();
   }
 
@@ -1546,9 +1743,8 @@ export default class AttachmentManagerPlugin extends Plugin {
         entries: [],
       },
       attached: false,
+      limit: this.settings.journalLimit,
       pending: 0,
-      unrecorded: 0,
-      full: false,
       saveFailed: false,
       saveRecovered: false,
     };
@@ -1564,15 +1760,10 @@ export default class AttachmentManagerPlugin extends Plugin {
    * exposure, against a whole batch before.
    */
   private async recordInBatch(open: OpenBatch, entry: JournalEntry): Promise<void> {
-    if (this.settings.journalLimit <= 0) return; // history off: nothing to record
-    if (open.full || open.batch.entries.length >= MAX_JOURNAL_ENTRIES) {
-      // The journal's total-entry ceiling exists because `saveSettings`
-      // re-serializes every setting on routine UI actions, so an unbounded batch
-      // turns each click into a multi-megabyte write. The newest batch used to be
-      // exempt from it entirely, which reopened exactly that hole. Bounded here
-      // instead, and the caller tells the user rather than silently dropping it.
-      open.full = true;
-      open.unrecorded++;
+    if (open.limit <= 0) return; // history off for this action: nothing to record
+    if (!this.batchHasRoom(open)) {
+      // Unreachable while every loop checks `batchHasRoom` before it mutates.
+      console.error(`Attachment Audit: the cleanup history is full; ${entry.from} was not recorded`);
       return;
     }
     open.batch.entries.push(entry);
@@ -1581,11 +1772,7 @@ export default class AttachmentManagerPlugin extends Plugin {
     // one file rather than after a whole flush interval.
     const first = !open.attached;
     if (!open.attached) {
-      this.settings.journal = appendBatch(
-        this.settings.journal,
-        open.batch,
-        this.settings.journalLimit
-      );
+      this.settings.journal = appendBatch(this.settings.journal, open.batch, open.limit);
       open.attached = true;
     }
     open.pending++;
@@ -1598,14 +1785,42 @@ export default class AttachmentManagerPlugin extends Plugin {
   }
 
   /**
+   * Whether `open` can record one more entry. Every mutation loop asks BEFORE it
+   * changes a file, and stops when the answer is no.
+   *
+   * A batch is capped at {@link MAX_JOURNAL_ENTRIES} because `saveSettings`
+   * re-serializes every setting on routine UI actions, so an unbounded batch
+   * turns each click into a multi-megabyte write. The trash loop used to carry
+   * on past the cap and count the extra files as "unrecorded"; the move loop
+   * carried on and did not even count them, so moving 5,001 files reported
+   * success with the last one impossible to undo. No file is changed now
+   * without a record it can be put back from.
+   */
+  private batchHasRoom(open: OpenBatch): boolean {
+    return open.limit <= 0 || open.batch.entries.length < MAX_JOURNAL_ENTRIES;
+  }
+
+  /** Say that a bulk action stopped at the cleanup history's per-action cap. */
+  private reportCapped(done: number, verb: string): void {
+    new Notice(
+      `${PRODUCT_NAME}: ${verb} ${done} ${plural(done, "file")} and stopped — one action can record at most ` +
+        `${MAX_JOURNAL_ENTRIES} files in the cleanup history. Run it again for the rest.`,
+      10000
+    );
+  }
+
+  /**
    * Prove the cleanup history can be written BEFORE anything is mutated. Without
    * it a batch smaller than {@link JOURNAL_FLUSH_EVERY} finished every mutation
    * before its first write was even attempted, so a read-only or full disk left
    * the whole action without an undo record. Costs one `data.json` write per
    * action, and nothing when history is off.
    */
-  private async journalWritable(): Promise<boolean> {
-    if (this.settings.journalLimit <= 0) return true;
+  private async journalWritable(limit: number): Promise<boolean> {
+    // The write hold is checked FIRST. Switching history off must not become a
+    // way round it: the user was told nothing would be cleaned up this session.
+    // `limit` is the action's own, read once when it started.
+    if (limit <= 0 && !this.holdWrites) return true;
     if (await this.saveJournal()) return true;
     new Notice(
       `${PRODUCT_NAME}: the cleanup history cannot be saved right now, so nothing was changed. See the console for the cause.`,
@@ -1662,6 +1877,10 @@ export default class AttachmentManagerPlugin extends Plugin {
    * disappeared. An unrecorded cleanup is bad; an unreported one is worse.
    */
   private async saveJournal(): Promise<boolean> {
+    if (this.holdWrites) {
+      console.error("Attachment Audit: settings could not be read at startup, so the cleanup history is not being saved");
+      return false;
+    }
     try {
       await this.saveSettings();
       return true;
@@ -1679,42 +1898,33 @@ export default class AttachmentManagerPlugin extends Plugin {
    * and the caller is told exactly which ones failed.
    */
   async restoreBatch(batchId: string): Promise<{ restored: string[]; failed: string[] }> {
+    const run = await this.exclusive("a restore", null, () => this.restoreBatchExclusive(batchId));
+    if (!run) return { restored: [], failed: [] };
+    // Outside the lock, because what it ends in is a scan, and a scan does not
+    // start while a vault-changing operation holds the lock.
+    if (run.landedAt.length > 0) await this.settleCacheThenRescan(run.landedAt);
+    else this.refreshViews();
+    return { restored: run.restored, failed: run.failed };
+  }
+
+  /** The body of {@link restoreBatch}; `null` when nothing was attempted. */
+  private async restoreBatchExclusive(
+    batchId: string
+  ): Promise<{ restored: string[]; failed: string[]; landedAt: string[] } | null> {
     const batch = this.settings.journal.find((b) => b.id === batchId);
-    const restored: string[] = [];
-    const failed: string[] = [];
-    if (!batch) return { restored, failed };
-
-    // Same guard every other vault-mutating action carries: a restore racing a
-    // scan would have its results immediately superseded by stale ones.
-    if (this.scanning) {
-      new Notice(`${PRODUCT_NAME}: a scan is running — try again in a moment.`);
-      return { restored, failed };
-    }
-    // Obsidian shares one plugin instance across windows, so two open history
-    // modals can both pass the restorability check before either writes
-    // `revertedAt` — and the second pass would restore a DIFFERENT trash
-    // candidate over the first one's work.
-    if (this.restoringBatches.has(batchId)) {
-      new Notice(`${PRODUCT_NAME}: that restore is already running.`);
-      return { restored, failed };
-    }
-
+    if (!batch) return null;
     const verdict = restorability(batch);
     if (!verdict.restorable) {
       new Notice(`${PRODUCT_NAME}: ${verdict.reason ?? "this cannot be restored."}`);
-      return { restored, failed };
+      return null;
     }
 
-    this.restoringBatches.add(batchId);
-    const landedAt: string[] = [];
-    const reasons: string[] = [];
-    const unindexed: string[] = [];
     // Walk `.trash` ONCE for the whole batch. Listing it per entry made a
     // 500-file restore do 500 recursive walks of a directory holding everything
     // the user has ever deleted.
     let trashIndex: TrashIndex = new Map();
-    let trashCount = 0;
     if (batch.op === "trash") {
+      let trashCount = 0;
       const adapter = this.app.vault.adapter;
       try {
         if (adapter && (await adapter.exists(TRASH_DIR))) {
@@ -1729,19 +1939,30 @@ export default class AttachmentManagerPlugin extends Plugin {
         console.error("Attachment Audit: could not read the vault's trash", err);
       }
       if (trashCount === 0) {
-        this.restoringBatches.delete(batchId);
         new Notice(`${PRODUCT_NAME}: the vault's trash is empty or unreadable — nothing to put back.`);
-        return { restored, failed };
+        return null;
       }
     }
-    // Per-entry results, so re-running a partial restore does not search for —
-    // or pull a second file out of the trash for — an entry already put back.
-    const restoredTo = new Map<string, string>();
+
+    // Each success is recorded on the batch the moment it happens and persisted
+    // as the restore goes, like the cleanup it reverses. It used to be recorded
+    // only after the loop, by a save whose failure was not caught: a full disk
+    // or a sync client holding data.json threw out of the restore past its
+    // report and its rescan, and left the history modal stuck on "Restoring…".
+    // A working copy, so the stored batch changes only through `replaceBatch`.
+    const working: JournalBatch = { ...batch, entries: batch.entries.map((e) => ({ ...e })) };
+    this.settings.journal = replaceBatch(this.settings.journal, batchId, () => working);
+
+    const restored: string[] = [];
+    const failed: string[] = [];
+    const landedAt: string[] = [];
+    const reasons: string[] = [];
+    const unindexed: string[] = [];
     // Basenames this batch trashed more than once. For those, name and size
     // cannot tell the entries apart and only a content hash can — see the
     // `requireContentMatch` note in `selectTrashCandidate`.
     const basenameCounts = new Map<string, number>();
-    for (const entry of batch.entries) {
+    for (const entry of working.entries) {
       const name = attachmentBaseName(entry.from);
       basenameCounts.set(name, (basenameCounts.get(name) ?? 0) + 1);
     }
@@ -1751,57 +1972,65 @@ export default class AttachmentManagerPlugin extends Plugin {
     // second entry.
     const consumedTrashPaths = new Set<string>();
     let alreadyDone = 0;
-    try {
-      // Reverse order, so a batch that moved A onto B's old path undoes B first.
-      for (const entry of [...batch.entries].reverse()) {
-        if (entry.restoredTo) {
-          alreadyDone++;
-          continue;
-        }
-        try {
-          const outcome =
-            batch.op === "trash"
-              ? await this.restoreFromLocalTrash(
-                  entry,
-                  trashIndex,
-                  consumedTrashPaths,
-                  (basenameCounts.get(attachmentBaseName(entry.from)) ?? 0) > 1
-                )
-              : await this.reverseMove(entry);
-          if (outcome.path) {
-            restored.push(entry.from);
-            landedAt.push(outcome.path);
-            if (outcome.unindexed) unindexed.push(outcome.path);
-            restoredTo.set(entry.from, outcome.path);
-          } else {
-            failed.push(entry.from);
-            if (outcome.reason && !reasons.includes(outcome.reason)) reasons.push(outcome.reason);
-          }
-        } catch (err) {
-          console.error(`Attachment Audit: could not restore ${entry.from}`, err);
-          failed.push(entry.from);
-        }
+    let pending = 0;
+    let stoppedEarly = false;
+    const flush = async (): Promise<boolean> => {
+      if (pending === 0) return true;
+      if (!(await this.saveJournal())) return false;
+      pending = 0;
+      return true;
+    };
+
+    // Reverse order, so a batch that moved A onto B's old path undoes B first.
+    for (const entry of [...working.entries].reverse()) {
+      if (this.unloaded) break;
+      // Per-entry state, so re-running a partial restore does not search for —
+      // or pull a second file out of the trash for — an entry already put back.
+      if (entry.restoredTo) {
+        alreadyDone++;
+        continue;
       }
-    } finally {
-      this.restoringBatches.delete(batchId);
+      try {
+        const outcome =
+          working.op === "trash"
+            ? await this.restoreFromLocalTrash(
+                entry,
+                trashIndex,
+                consumedTrashPaths,
+                (basenameCounts.get(attachmentBaseName(entry.from)) ?? 0) > 1
+              )
+            : await this.reverseMove(entry);
+        if (outcome.path) {
+          entry.restoredTo = outcome.path;
+          restored.push(entry.from);
+          landedAt.push(outcome.path);
+          if (outcome.unindexed) unindexed.push(outcome.path);
+          pending++;
+          // Stop on a failed write, as the cleanup loops do: restoring on past it
+          // puts back files the history on disk does not know are back, which a
+          // later run would then go looking for again. Retried below.
+          if (pending >= JOURNAL_FLUSH_EVERY && !(await flush())) {
+            stoppedEarly = true;
+            break;
+          }
+        } else {
+          failed.push(entry.from);
+          if (outcome.reason && !reasons.includes(outcome.reason)) reasons.push(outcome.reason);
+        }
+      } catch (err) {
+        console.error(`Attachment Audit: could not restore ${entry.from}`, err);
+        failed.push(entry.from);
+      }
     }
 
-    // Persist per-entry outcomes, and retire the batch only when every entry has
-    // been put back — across runs, not just this one. Marking it reverted after a
-    // partial restore stripped the button and stranded the rest; NOT recording
-    // the successes meant a re-run reported them as failures and searched the
-    // trash for them again.
-    if (restoredTo.size > 0 || alreadyDone > 0) {
-      const complete = failed.length === 0;
-      this.settings.journal = replaceBatch(this.settings.journal, batchId, (b) => ({
-        ...b,
-        entries: b.entries.map((e) =>
-          restoredTo.has(e.from) ? { ...e, restoredTo: restoredTo.get(e.from) } : e
-        ),
-        revertedAt: complete ? new Date().toISOString() : b.revertedAt,
-      }));
-      await this.saveSettings();
+    // Retire the batch only when every entry has been put back — across runs,
+    // not just this one. Marking it reverted after a partial restore stripped
+    // the button and stranded the rest.
+    if (!working.revertedAt && working.entries.every((e) => e.restoredTo)) {
+      working.revertedAt = new Date().toISOString();
+      pending++;
     }
+    const saved = await flush();
 
     // Report where files ACTUALLY landed. An occupied original path gets a unique
     // name, and saying "restored" while pointing at a path holding something else
@@ -1830,9 +2059,21 @@ export default class AttachmentManagerPlugin extends Plugin {
       `${PRODUCT_NAME}: ${parts.join(", ")}.`,
       failed.length > 0 || unindexed.length > 0 ? 10000 : undefined
     );
-    if (landedAt.length > 0) await this.settleCacheThenRescan(landedAt);
-    else this.refreshViews();
-    return { restored, failed };
+    if (!saved) {
+      new Notice(
+        `${PRODUCT_NAME}: the files above are back, but the cleanup history could not be updated to say so` +
+          `${stoppedEarly ? ", so the restore stopped early" : ""}. After a restart it may offer to restore them ` +
+          "again. See the console for the cause.",
+        15000
+      );
+    } else if (stoppedEarly) {
+      new Notice(
+        `${PRODUCT_NAME}: the cleanup history briefly could not be saved, so the restore stopped early. ` +
+          "Everything put back so far is recorded; restore again for the rest.",
+        10000
+      );
+    }
+    return { restored, failed, landedAt };
   }
 
   /**
@@ -1853,7 +2094,11 @@ export default class AttachmentManagerPlugin extends Plugin {
     // it has to match, or the file sitting at that path is not the one we moved
     // and undoing would relocate a stranger and re-point the vault's links at it.
     if (entry.headHash !== undefined || entry.fullHash !== undefined) {
-      const now = await this.maybeHashFile(file);
+      // `contentHash`, not `maybeHashFile`: verifying a record must not depend on
+      // whether NEW records are being kept. With history switched off after a
+      // move, `maybeHashFile` returned nothing, the comparison failed, and every
+      // undo of that move was refused as "not the one that was moved".
+      const now = await this.contentHash(file);
       if (
         (entry.headHash !== undefined && now?.head !== entry.headHash) ||
         (entry.fullHash !== undefined && now?.full !== entry.fullHash)
@@ -2086,8 +2331,20 @@ export default class AttachmentManagerPlugin extends Plugin {
    * `recordBatch` anyway) and above {@link HASH_MAX_BYTES}, because there is no
    * ranged read — hashing 64 KB of a 4 GB video still reads 4 GB.
    */
-  private async maybeHashFile(file: TFile): Promise<{ head: string; full: string } | undefined> {
-    if (this.settings.journalLimit <= 0) return undefined;
+  private async maybeHashFile(
+    file: TFile,
+    open?: OpenBatch
+  ): Promise<{ head: string; full: string } | undefined> {
+    if ((open ? open.limit : this.settings.journalLimit) <= 0) return undefined;
+    return this.contentHash(file);
+  }
+
+  /**
+   * Head and whole-file hash of a vault file, for VERIFYING an existing record.
+   * Unlike {@link maybeHashFile} it ignores the history setting; it still skips
+   * files above {@link HASH_MAX_BYTES}, which were never recorded with a hash.
+   */
+  private async contentHash(file: TFile): Promise<{ head: string; full: string } | undefined> {
     if (file.stat.size > HASH_MAX_BYTES) return undefined;
     return this.hashFile(this.app.vault.adapter, file.path);
   }
@@ -2122,17 +2379,27 @@ export default class AttachmentManagerPlugin extends Plugin {
    * forever and every click re-walks the trash to fail again.
    */
   async dismissBatch(batchId: string): Promise<void> {
-    this.settings.journal = replaceBatch(this.settings.journal, batchId, (b) => ({
-      ...b,
-      revertedAt: b.revertedAt ?? new Date().toISOString(),
-    }));
-    await this.saveSettings();
+    await this.exclusive("a cleanup history change", undefined, async () => {
+      this.settings.journal = replaceBatch(this.settings.journal, batchId, (b) => ({
+        ...b,
+        revertedAt: b.revertedAt ?? new Date().toISOString(),
+      }));
+      if (!(await this.saveJournal())) {
+        new Notice(`${PRODUCT_NAME}: the cleanup history could not be saved. See the console for the cause.`);
+      }
+    });
     this.refreshViews();
   }
 
   async clearJournal(): Promise<void> {
-    this.settings.journal = [];
-    await this.saveSettings();
+    // Under the lock: clearing while a cleanup is recording would detach its open
+    // batch, and everything it did after that would go unrecorded.
+    await this.exclusive("a cleanup history change", undefined, async () => {
+      this.settings.journal = [];
+      if (!(await this.saveJournal())) {
+        new Notice(`${PRODUCT_NAME}: the cleanup history could not be saved. See the console for the cause.`);
+      }
+    });
     this.refreshViews();
   }
 
@@ -2152,6 +2419,26 @@ export default class AttachmentManagerPlugin extends Plugin {
   }
 
   /**
+   * What a move or rename leaves pointing at the old path. One sentence for
+   * both, because the move dialog and the rename prompt describe the same
+   * limitation, and the rename prompt used to say nothing at all.
+   *
+   * The list has to match what the safety scan reads. It once named raw HTML
+   * and frontmatter strings only, while `findMentionedAttachments` also reads
+   * CSS snippets and themes, other plugins' data.json, and in-vault text
+   * attachments (SVG, HTML, Excalidraw, drawio, JSON). Obsidian rewrites none of
+   * those either, so the trash action treated a CSS-snippet reference as sacred
+   * enough to abort on, while the move action would quietly break it.
+   */
+  describeUnrewrittenReferences(): string {
+    return (
+      "Markdown, wikilink, and canvas links are updated. References Obsidian cannot " +
+      "rewrite are not: raw HTML <img src>, frontmatter path strings, CSS snippets " +
+      "and themes, other plugins' settings, and paths inside SVG, HTML or drawing files."
+    );
+  }
+
+  /**
    * The single source of truth for the move action's confirm copy. It used to be
    * written out twice — in the bulk bar and in the row menu — with different
    * wording, so the two surfaces described the same operation differently.
@@ -2159,20 +2446,9 @@ export default class AttachmentManagerPlugin extends Plugin {
   describeMoveAction(count: number): string {
     const folder = this.settings.attachmentFolder.trim();
     const what = count === 1 ? "this file" : `${count} selected files`;
-    // The list of what is NOT rewritten has to match what the safety scan reads.
-    //
-    // It named raw HTML and frontmatter strings only, while `findMentionedAttachments`
-    // also reads CSS snippets and themes, other plugins' data.json, and in-vault
-    // text attachments (SVG, HTML, Excalidraw, drawio, JSON). Obsidian rewrites
-    // none of those either — so the trash action treats a CSS-snippet reference as
-    // sacred enough to abort on, while the move action would quietly break it.
     return (
-      `Move ${what} into "${folder}"? ` +
-      "Markdown, wikilink, and canvas links are updated. References Obsidian cannot " +
-      "rewrite are not: raw HTML <img src>, frontmatter path strings, CSS snippets " +
-      "and themes, other plugins' settings, and paths inside SVG, HTML or drawing " +
-      `files. Files already in "${folder}" — including in its subfolders — are left ` +
-      "where they are."
+      `Move ${what} into "${folder}"? ${this.describeUnrewrittenReferences()} ` +
+      `Files already in "${folder}" — including in its subfolders — are left where they are.`
     );
   }
 
@@ -2181,10 +2457,6 @@ export default class AttachmentManagerPlugin extends Plugin {
     for (const view of this.views()) view.resetFilter();
   }
 
-  /**
-   * Honest one-liner about where trashed files go, per the user's actual "Deleted
-   * files" setting — so we never promise recoverability when it's set to permanent.
-   */
   /**
    * Where a trashed file will go, per the user's "Deleted files" setting. Only
    * `local` is reachable from a plugin, so this is what decides whether the
@@ -2206,6 +2478,10 @@ export default class AttachmentManagerPlugin extends Plugin {
     }
   }
 
+  /**
+   * Honest one-liner about where trashed files go, per the user's actual "Deleted
+   * files" setting — so we never promise recoverability when it's set to permanent.
+   */
   trashDestinationNote(): string {
     switch (this.trashDestination()) {
       case "permanent":

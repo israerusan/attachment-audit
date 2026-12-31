@@ -27,6 +27,7 @@ import { runCustomRules } from "../rules/customRuleEngine";
 import { sortIssues } from "../rules/severity";
 import { kbToBytes } from "../utils/sizes";
 import { issueKey } from "../utils/ids";
+import { toHex } from "../utils/hex";
 
 export interface ScanResult {
   issues: AttachmentIssue[];
@@ -135,7 +136,7 @@ const BINARY_ATTACHMENT_EXTS = new Set([
   "ttf", "otf", "ttc", "woff", "woff2", "eot",
   // databases and binary data
   "db", "sqlite", "sqlite3", "mdb", "accdb", "realm", "parquet", "avro", "orc",
-  "pack", "idx", "npy", "npz", "pt", "pth", "onnx", "safetensors", "gguf", "bin",
+  "pack", "idx", "npy", "npz", "pt", "pth", "onnx", "safetensors", "gguf",
   // design and 3D binaries
   "sketch", "fig", "xd", "afdesign", "afphoto", "blend", "fbx", "glb", "stl",
   "3ds", "max", "c4d", "ai", "indd", "swf",
@@ -148,7 +149,7 @@ const BINARY_ATTACHMENT_EXTS = new Set([
   // plausible text form belong here (`.ts` is TypeScript as often as video, so
   // it stays readable).
   "m4b", "m4p", "m4r", "caf", "dsf", "dff", "wv", "mka", "ra", "rm", "rmvb",
-  "mxf", "divx", "f4v", "asf", "qt", "braw", "r3d",
+  "mxf", "divx", "f4v", "asf", "qt",
   "jxl", "jp2", "j2k", "jpx", "exr", "dds", "tga", "qoi", "cur", "pcx", "wmf", "emf",
   "cbz", "cbr", "cb7", "lz", "lzma", "img", "vhd", "vhdx", "qcow2",
   "ipa", "xpi", "crx", "msix", "appx", "xmind", "kmz", "svgz", "emz",
@@ -752,12 +753,7 @@ async function forEachSourceText(
 
 /** SHA-256 hex of a file's bytes, via the Web Crypto API (available at runtime). */
 async function hashFile(app: App, file: TFile): Promise<string> {
-  const buf = await app.vault.readBinary(file);
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
-  return hex;
+  return toHex(await crypto.subtle.digest("SHA-256", await app.vault.readBinary(file)));
 }
 
 /**
